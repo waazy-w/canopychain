@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Compile
+        run: npm run compile
+      - name: Types
+        run: npx tsc --noEmit
+      - name: Tests
+        run: npm test
+
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - run: pip install -r backend/requirements.txt
+      # The oracle integration test skips itself without a local chain, so give it one.
+      - name: Start a local chain and deploy the contract
+        working-directory: contracts
+        run: |
+          npm ci --no-audit --no-fund
+          nohup npx hardhat node > "$RUNNER_TEMP/chain.log" 2>&1 &
+          for i in $(seq 1 60); do
+            if (: < /dev/tcp/127.0.0.1/8545) 2> /dev/null; then break; fi
+            [ "$i" -lt 60 ] || { cat "$RUNNER_TEMP/chain.log"; exit 1; }
+            sleep 1
+          done
+          npm run deploy:local
+      - name: Tests
+        working-directory: backend
+        env:
+          CANOPY_IT_CONTRACTS_JSON: ../contracts/deployments/local.json
+        run: |
+          python -m pytest -ra | tee "$RUNNER_TEMP/pytest.log"
+          if tail -n 1 "$RUNNER_TEMP/pytest.log" | grep -q skipped; then echo "::error::A test was skipped"; exit 1; fi
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - id: install
+        run: npm ci --no-audit --no-fund
+      - name: Lint
+        run: npm run lint
+      - name: Types
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run typecheck
+      - name: Build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run build
